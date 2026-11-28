@@ -22,7 +22,7 @@ plugin. Apps connected to that daemon then list the machine as a host.
   forward to the daemon's port, checks it, and saves the host with it, so a password login is
   enough to deploy an SSH host;
 - shows a QR code and link that pair a phone or another app with the password included: through
-  the relay when it is on, and over SSH for the Paseo app for Android, with the host key and, with
+  the relay when it is on, and over SSH for the Paseo app on Android and iOS, with the host key and, with
   a dedicated key, that key;
 - on a redeploy, moves Paseo to the latest release (or the version you enter) and Node.js to the
   newest 24 release, and warns before any downgrade.

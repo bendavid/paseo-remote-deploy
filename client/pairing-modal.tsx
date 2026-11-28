@@ -112,8 +112,8 @@ export function PairingModal({
           {kind === "ssh" ? (
             <>
               <Text style={style.text}>
-                Scan this code with the Paseo app for Android, or open the link on the device, to
-                add {label} over SSH with its password and host key
+                Scan this code with the Paseo app on a phone, or open the link on the device, to add{" "}
+                {label} over SSH with its password and host key
                 {pairing?.includesKey
                   ? ", and the key this daemon logs in with, which only reaches the daemon"
                   : ""}
