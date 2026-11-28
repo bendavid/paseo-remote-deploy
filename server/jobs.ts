@@ -1,4 +1,4 @@
-import type { DeployRequest, Job, JobSummary, Pairing } from "../shared/rpc";
+import type { DeployRequest, Job, JobSummary, Pairing, PairingKind } from "../shared/rpc";
 import { DeployJob, type DeployDependencies } from "./deploy";
 
 /** Each deploy holds an ssh process and possibly a long npm install on the remote machine. */
@@ -34,8 +34,8 @@ export class DeployJobs {
     return this.jobs.get(jobId)?.snapshot() ?? null;
   }
 
-  pairing(jobId: string): Pairing | null {
-    return this.jobs.get(jobId)?.pairing() ?? null;
+  pairing(jobId: string, kind?: PairingKind, address?: string | null): Pairing | null {
+    return this.jobs.get(jobId)?.pairing(kind, address) ?? null;
   }
 
   answer(jobId: string, promptId: string, value: string | null): boolean {

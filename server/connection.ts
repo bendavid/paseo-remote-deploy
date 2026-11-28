@@ -1,12 +1,16 @@
 import { createHash } from "node:crypto";
 import { parseSshDestination } from "../shared/form";
 
-/** The saved-host connection Paseo opens through `ssh -W 127.0.0.1:<daemonPort>`. */
+/**
+ * The saved-host connection Paseo opens through `ssh -W 127.0.0.1:<daemonPort>`. With an
+ * identity file, Paseo logs in with that key alone (`-o IdentitiesOnly=yes -i <file>`).
+ */
 export function sshConnection(input: {
   destination: string;
   sshPort: number | null;
   daemonPort: number;
   password: string;
+  identityFile?: string | null;
 }): string {
   const parsed = parseSshDestination(input.destination);
   if (typeof parsed === "string") throw new Error(parsed);
@@ -18,6 +22,7 @@ export function sshConnection(input: {
     daemonPort: String(input.daemonPort),
     password: input.password,
   });
+  if (input.identityFile) query.set("identityFile", input.identityFile);
   return `ssh://${user}${host}${port}?${query.toString()}`;
 }
 
@@ -46,6 +51,43 @@ export function pairingLink(connection: string, daemonPairingUrl: string | null)
     // Paseo's web app, as the daemon uses by default.
   }
   return `${base.replace(/\/+$/u, "")}/#connect=${encodeURIComponent(connection)}`;
+}
+
+/** Paseo's default daemon port, which an `#ssh=` link leaves out. */
+const DEFAULT_DAEMON_PORT = 6767;
+
+/** What a device needs to add the host over SSH from a link. */
+export interface SshLink {
+  user: string;
+  /** A host name or address, IPv6 without brackets. */
+  host: string;
+  /** Null for 22. */
+  port: number | null;
+  daemonPort: number;
+  /** The host's public key as its .pub file starts: `<type> <base64>`. */
+  hostKey: string;
+  password: string;
+  /** The 32-byte seed of an Ed25519 login key for the device, or null for its own key. */
+  loginKeySeed: Buffer | null;
+}
+
+/**
+ * The app's `#ssh=` link, the same text Paseo's `buildSshConnectionLink` produces: an
+ * `ssh://user@host[:port]` target with the host key, password and optional login key as options.
+ */
+export function sshLink(link: SshLink, appBaseUrl = APP_URL): string {
+  const host = link.host.includes(":") ? `[${link.host}]` : link.host;
+  const port = link.port === null || link.port === 22 ? "" : `:${link.port}`;
+  const url = new URL(`ssh://${encodeURIComponent(link.user)}@${host}${port}`);
+  if (link.daemonPort !== DEFAULT_DAEMON_PORT) {
+    url.searchParams.set("daemonPort", String(link.daemonPort));
+  }
+  url.searchParams.set("hostKey", link.hostKey);
+  url.searchParams.set("password", link.password);
+  if (link.loginKeySeed) {
+    url.searchParams.set("key", `ssh-ed25519:${link.loginKeySeed.toString("base64url")}`);
+  }
+  return `${appBaseUrl.replace(/\/+$/u, "")}/#ssh=${encodeURIComponent(url.toString())}`;
 }
 
 /**

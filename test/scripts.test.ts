@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -23,6 +24,7 @@ import {
   PROBE,
   PRUNE_NODE,
   RESOLVE_PASEO,
+  SET_AUTHORIZED_KEYS,
   SET_CRONTAB,
   STOP_DAEMON,
   TERMINAL_SOCKETS,
@@ -569,4 +571,95 @@ describe("Node.js folders", () => {
       chmodSync(stuck, 0o755);
     }
   });
+});
+
+describe("SET_AUTHORIZED_KEYS", () => {
+  const TAG = "paseo-remote-deploy:0123456789abcdef";
+  const ours = (name: string) => `restrict,port-forwarding ssh-ed25519 ${name} ${TAG}`;
+
+  test("creates ~/.ssh and the file for a first key, private to the account", () => {
+    const home = mkdtempSync(join(tmpdir(), "rd-keys-"));
+    const lines = [ours("DAEMON"), `${ours("DEVICE")}:device`].join("\n");
+    const values = run(SET_AUTHORIZED_KEYS, { HOME: home, KEY_TAG: TAG, KEY_LINES: lines });
+    const file = join(home, ".ssh", "authorized_keys");
+    expect(values.get("authorizedKeys")).toBe(file);
+    expect(readFileSync(file, "utf8")).toBe(`${lines}\n`);
+    expect(statSync(join(home, ".ssh")).mode & 0o777).toBe(0o700);
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+  });
+
+  test("replaces and removes only this deployment's lines", () => {
+    const home = mkdtempSync(join(tmpdir(), "rd-keys-"));
+    mkdirSync(join(home, ".ssh"), { mode: 0o700 });
+    const file = join(home, ".ssh", "authorized_keys");
+    // The last line has no line break, as some editors leave it.
+    const others = [
+      "ssh-ed25519 MINE me@laptop",
+      "# a comment",
+      "ssh-ed25519 OTHER paseo-remote-deploy:fedcba9876543210",
+    ];
+    writeFileSync(file, `${others[0]}\n${ours("OLD")}\n${others[1]}\n${others[2]}`);
+
+    run(SET_AUTHORIZED_KEYS, { HOME: home, KEY_TAG: TAG, KEY_LINES: ours("NEW") });
+    expect(readFileSync(file, "utf8")).toBe(`${others.join("\n")}\n${ours("NEW")}\n`);
+
+    run(SET_AUTHORIZED_KEYS, { HOME: home, KEY_TAG: TAG, KEY_LINES: "" });
+    expect(readFileSync(file, "utf8")).toBe(`${others.join("\n")}\n`);
+  });
+
+  test("leaves the file alone when there is nothing of this deployment's to remove", () => {
+    const home = mkdtempSync(join(tmpdir(), "rd-keys-"));
+    expect(run(SET_AUTHORIZED_KEYS, { HOME: home, KEY_TAG: TAG, KEY_LINES: "" }).size).toBe(0);
+    expect(existsSync(join(home, ".ssh"))).toBe(false);
+
+    mkdirSync(join(home, ".ssh"));
+    const file = join(home, ".ssh", "authorized_keys");
+    writeFileSync(file, "ssh-ed25519 MINE me@laptop\n", { mode: 0o644 });
+    const before = statSync(file);
+    run(SET_AUTHORIZED_KEYS, { HOME: home, KEY_TAG: TAG, KEY_LINES: "" });
+    const after = statSync(file);
+    expect([after.ino, after.mode, after.mtimeMs]).toEqual([
+      before.ino,
+      before.mode,
+      before.mtimeMs,
+    ]);
+  });
+
+  test("edits the file a symbolic link points to, and keeps the link", () => {
+    const home = mkdtempSync(join(tmpdir(), "rd-keys-"));
+    mkdirSync(join(home, ".ssh"));
+    mkdirSync(join(home, "managed"));
+    writeFileSync(join(home, "managed", "keys"), "ssh-ed25519 MINE me@laptop\n");
+    symlinkSync("../managed/keys", join(home, ".ssh", "authorized_keys"));
+
+    const values = run(SET_AUTHORIZED_KEYS, { HOME: home, KEY_TAG: TAG, KEY_LINES: ours("NEW") });
+    expect(values.get("authorizedKeys")).toBe(`${home}/.ssh/../managed/keys`);
+    expect(lstatSync(join(home, ".ssh", "authorized_keys")).isSymbolicLink()).toBe(true);
+    expect(readFileSync(join(home, "managed", "keys"), "utf8")).toBe(
+      `ssh-ed25519 MINE me@laptop\n${ours("NEW")}\n`,
+    );
+  });
+});
+
+test("INSPECT reports the host key a pairing link carries, sshd's release and the client address", () => {
+  const home = mkdtempSync(join(tmpdir(), "rd-inspect-"));
+  const keys = mkdtempSync(join(tmpdir(), "rd-hostkeys-"));
+  writeFileSync(
+    join(keys, "ssh_host_ecdsa_key.pub"),
+    "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTY= root@box\n",
+  );
+  writeFileSync(join(keys, "ssh_host_rsa_key.pub"), "ssh-rsa AAAAB3NzaC1yc2E= root@box\n");
+  const values = run(INSPECT, {
+    HOME: home,
+    REQ_INSTALL_DIR: "",
+    REQ_PASEO_HOME: "",
+    PASEO_REMOTE_DEPLOY_HOST_KEYS: keys,
+    SSH_CONNECTION: "192.0.2.5 50022 198.51.100.7 22",
+  });
+  expect(values.get("hostKey")).toBe("ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTY=");
+  expect(values.get("sshVersion")).toMatch(/^OpenSSH_\d+\.\d+/u);
+  expect(values.get("sshClient")).toBe("192.0.2.5");
+  const inspection = readInspection(values);
+  expect(inspection.hostKey).toBe("ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTY=");
+  expect(inspection.sshVersion?.major).toBeGreaterThanOrEqual(7);
 });

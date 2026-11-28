@@ -17,8 +17,13 @@ plugin. Apps connected to that daemon then list the machine as a host.
   background process with a `@reboot` crontab line, or a crontab keep-alive, depending on what the
   machine allows, and asks before installing when none of them would;
 - adds the host over SSH (needs key login) or through Paseo's end-to-end encrypted relay, or a
-  relay you run; SSH deploys can turn the relay on as well. With the relay on, a button shows a
-  QR code and link that pair another device with the password included;
+  relay you run; SSH deploys can turn the relay on as well;
+- with **Use a dedicated key**, generates a key for that host alone, which the machine only lets
+  forward to the daemon's port, checks it, and saves the host with it, so a password login is
+  enough to deploy an SSH host;
+- shows a QR code and link that pair a phone or another app with the password included: through
+  the relay when it is on, and over SSH for the Paseo app for Android, with the host key and, with
+  a dedicated key, that key;
 - on a redeploy, moves Paseo to the latest release (or the version you enter) and Node.js to the
   newest 24 release, and warns before any downgrade.
 
@@ -48,6 +53,10 @@ Open **Remote Deploy** in the sidebar footer or from the Command Center.
 | `~/.config/systemd/user/paseo-remote-deploy-<id>.service`, `loginctl enable-linger` | The user service, when systemd is used, pinned to the machine with `ConditionHost=`                                                                                                      |
 | Crontab lines tagged `#[paseo-remote-deploy:…]`                                     | `@reboot` start or keep-alive, when cron is used; other lines are never touched                                                                                                          |
 | `~/.paseo/terminal-worker/sock` as an empty file                                    | Only where the Paseo home cannot hold Unix sockets, such as AFS: Paseo then puts its terminal socket in `$TMPDIR` ([getpaseo/paseo#9213](https://github.com/getpaseo/paseo/issues/9213)) |
+| A line tagged `paseo-remote-deploy:<id>` in `~/.ssh/authorized_keys`                | Only with a dedicated key: the key, limited to forwarding to the daemon's port; other lines are never touched                                                                            |
+
+On the daemon's machine, a dedicated key is kept in
+`~/.local/share/paseo/remote-deploy/keys/<id>`, mode 600.
 
 Both directories, and the worktree root, can be changed in the form. The plugin refuses a Paseo home used by a daemon it
 did not install, and asks before taking over one that another setup configured.

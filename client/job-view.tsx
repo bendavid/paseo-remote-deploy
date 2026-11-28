@@ -3,7 +3,14 @@ import { useRpc } from "@getpaseo/plugin/client";
 import { ScrollView } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { answerPrompt, cancelDeploy, getJob, type Job, type JobResult } from "../shared/rpc";
+import {
+  answerPrompt,
+  cancelDeploy,
+  getJob,
+  type Job,
+  type JobResult,
+  type PairingKind,
+} from "../shared/rpc";
 import { PairingModal } from "./pairing-modal";
 import { Button, messageOf, STATUS_LABELS, statusColor, StepRow } from "./parts";
 import { PromptModal } from "./prompt-modal";
@@ -77,7 +84,7 @@ export function JobView({
   const answer = useRpc(answerPrompt);
   const cancel = useRpc(cancelDeploy);
   const [showLog, setShowLog] = useState(false);
-  const [showPairing, setShowPairing] = useState(false);
+  const [showPairing, setShowPairing] = useState<PairingKind | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const style = useMemo(
     () => ({
@@ -190,6 +197,12 @@ export function JobView({
             {job.result.worktreesRoot}. The daemon updates itself; run {job.result.installDir}
             /bin/paseo on the machine for the CLI.
           </Text>
+          {job.result.dedicatedKey ? (
+            <Text style={style.muted} selectable>
+              The host logs in with its own key, {job.result.dedicatedKey.fingerprint}, kept in{" "}
+              {job.result.dedicatedKey.file}. On the machine it can only forward to the daemon.
+            </Text>
+          ) : null}
         </View>
       ) : null}
       {actionError ? <Text style={style.danger}>{actionError}</Text> : null}
@@ -207,14 +220,21 @@ export function JobView({
             }}
           />
         ) : null}
-        {job.result?.pairing ? (
+        {job.result?.pairings.map((kind) => (
           <Button
-            label="Show pairing link"
+            key={kind}
+            label={
+              job.result!.pairings.length === 1
+                ? "Show pairing link"
+                : kind === "ssh"
+                  ? "Pair over SSH"
+                  : "Pair through the relay"
+            }
             tone="default"
             theme={theme}
-            onPress={() => setShowPairing(true)}
+            onPress={() => setShowPairing(kind)}
           />
-        ) : null}
+        ))}
         <Button label="Back" tone="default" theme={theme} onPress={onBack} />
       </View>
 
@@ -236,9 +256,10 @@ export function JobView({
       {showPairing && job.result ? (
         <PairingModal
           jobId={jobId}
+          kind={showPairing}
           label={job.result.label}
           theme={theme}
-          onClose={() => setShowPairing(false)}
+          onClose={() => setShowPairing(null)}
         />
       ) : null}
       {job.prompt ? (

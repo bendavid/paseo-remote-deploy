@@ -18,11 +18,34 @@ Before anything is downloaded, the plugin lists what it will fetch and from wher
 
 ## SSH or relay
 
-The host is saved as an SSH connection by default. Paseo keeps that link open with `ssh -o BatchMode=yes`, which cannot ask for a password, so it needs SSH key login. The plugin checks this before installing anything. If key login fails, you can cancel, or install and add the host through Paseo's end-to-end encrypted relay instead. Choosing relay up front skips the check: the remote daemon connects out to the relay and no SSH is needed after setup. An SSH deploy can also turn on **Enable relay**: the host is still saved as an SSH connection, and the remote daemon also connects to the relay so other devices can pair with it directly.
+The host is saved as an SSH connection by default. Paseo keeps that link open with `ssh -o BatchMode=yes`, which cannot ask for a password, so it needs SSH key login, or a dedicated key (below). The plugin checks key login before installing anything. If key login fails, you can cancel, or install and add the host through Paseo's end-to-end encrypted relay instead. Choosing relay up front skips the check: the remote daemon connects out to the relay and no SSH is needed after setup. An SSH deploy can also turn on **Enable relay**: the host is still saved as an SSH connection, and the remote daemon also connects to the relay so other devices can pair with it directly.
 
 Whenever the relay is on, you can enter a relay you run yourself, such as [paseo-relay](https://github.com/getpaseo/paseo-relay), as `host:port` with or without TLS, plus an optional different address for clients. Before installing anything, the plugin checks that the remote machine and this daemon can both reach it, and asks if either cannot. Leaving the field empty uses Paseo's relay, and redeploying with it empty switches back. Traffic is end-to-end encrypted either way, so the relay only sees encrypted data.
 
-With the relay on, the machine can also be paired directly with a phone or another app. After the deploy, **Show pairing link** shows a QR code and link that add the machine with its password; nothing is shown until you press it. The link gives full control of that daemon, so share it like the password. The plugin keeps it in memory only while the deploy is listed, and Paseo cannot recover it later because the saved host's password is not readable back. Redeploy for a new one, which also changes the password.
+After the deploy, **Show pairing link** shows a QR code and link that add the machine to a phone or another app with its password; nothing is shown until you press it. With the relay on, the link pairs through the relay. An SSH deploy also has an SSH link, for the Paseo app for Android, which adds the machine as an SSH host. It carries the address the device connects to, the machine's host key, so the app trusts the machine without asking, and the password. With a dedicated key (below) it also carries that key, so the device needs no setup; otherwise the device logs in with its own key, which you add to `~/.ssh/authorized_keys`. The address is what `ssh -G` resolves on this daemon's machine. Change it in the dialog when the device reaches the machine another way, such as over a VPN, or when this daemon goes through a jump host, which the app cannot use.
+
+The link gives full control of that daemon, so share it like the password. The plugin keeps it in memory only while the deploy is listed, and Paseo cannot recover it later because the saved host's password is not readable back. Redeploy for a new one, which also changes the password and the key.
+
+## A dedicated key
+
+An SSH deploy can turn on **Use a dedicated key**. The plugin then generates an Ed25519 key for this host alone, adds it to `~/.ssh/authorized_keys` on the machine, and saves the host with it. Paseo logs in with that key and no other (`-o IdentitiesOnly=yes -i <key>`), so your own login only has to work while you deploy, and a password does. The key stays on this daemon's machine in `~/.local/share/paseo/remote-deploy/keys/<deployment ID>`, mode 600 and without a passphrase, since nothing could type one. The option needs Paseo on this daemon to save SSH hosts with a key file (`identityFile`); with an older Paseo it is disabled.
+
+On the machine, the key can only forward to the daemon's port:
+
+```
+restrict,port-forwarding,permitopen="127.0.0.1:<port>",permitlisten="127.0.0.1:1",command="false" ssh-ed25519 … paseo-remote-deploy:<deployment ID>
+```
+
+- `restrict` turns off terminals, agent and X11 forwarding, `~/.ssh/rc` and all forwarding. `port-forwarding` turns TCP forwarding back on, and `permitopen` limits it to the daemon's port.
+- `permitlisten` on port 1, which an account cannot bind, stops the key from listening on ports with `ssh -R`, such as the daemon's port while the daemon is down. It needs OpenSSH 7.8; on an older machine the plugin leaves it out and warns. A machine older than OpenSSH 7.2 cannot restrict keys, and the plugin refuses the option there.
+- `command="false"` runs nothing a session asks for.
+- **Allowed source addresses** adds `from=`, so the key only works from the addresses or networks you enter. The address the machine sees this daemon connect from is in the deploy's log.
+
+sshd has no key option that stops the key from listening on Unix sockets in your account (`ssh -R /path:…`); only an administrator can, with `AllowStreamLocalForwarding` in sshd_config. Using the daemon still takes its password.
+
+Devices paired with the SSH link use the same key, so `from=` applies to them too, and removing the key's line cuts off this daemon and every paired device at once.
+
+After adding the line, the plugin logs in with the key as Paseo will and checks that it reaches the daemon, runs no command and opens no other port. If the check fails, for example because sshd reads keys from another file, `from=` does not match, or a key from your SSH config logged in instead, the plugin removes the line again and offers to save the host with your own SSH login. It only replaces lines that carry its tag, writes the new file beside the old one and renames it into place, and follows a symbolic link to the file it points to. A redeploy makes a new key, and a redeploy without the option removes it. Removing the host in Paseo leaves the line on the machine; delete the line ending in the deployment's tag yourself.
 
 ## Keeping the daemon running
 

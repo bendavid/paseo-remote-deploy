@@ -274,3 +274,148 @@ export class RemoteSession {
     }
   }
 }
+
+/** What `ssh -G` resolves a destination to, through ~/.ssh/config. */
+export interface ResolvedSshDestination {
+  user: string;
+  hostname: string;
+  port: number;
+  /** A ProxyJump or ProxyCommand that reaches the host, which a phone cannot use. */
+  proxy: string | null;
+}
+
+/** Reads the `key value` lines `ssh -G` prints. */
+export function parseSshConfigDump(text: string): ResolvedSshDestination | null {
+  const values = new Map<string, string>();
+  for (const line of text.split("\n")) {
+    const match = /^(\S+)\s+(.*)$/u.exec(line.trim());
+    if (match && !values.has(match[1]!.toLowerCase())) {
+      values.set(match[1]!.toLowerCase(), match[2]!.trim());
+    }
+  }
+  const user = values.get("user");
+  const hostname = values.get("hostname");
+  const port = Number(values.get("port") ?? "22");
+  if (!user || !hostname || !Number.isInteger(port) || port < 1 || port > 65535) return null;
+  const proxy = [values.get("proxyjump"), values.get("proxycommand")].find(
+    (value) => value !== undefined && value !== "" && value !== "none",
+  );
+  return { user, hostname, port, proxy: proxy ?? null };
+}
+
+/** Resolves the destination the way `ssh` would, without connecting. */
+export function resolveSshDestination(
+  target: SshTarget,
+  options: SshOptions,
+): Promise<ResolvedSshDestination | null> {
+  return new Promise((resolve) => {
+    const child = spawn("ssh", ["-G", ...sshBaseArgs(target, options), "--", target.destination], {
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    let stdout = "";
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      stdout += chunk;
+    });
+    child.on("error", () => resolve(null));
+    child.on("close", (code) => resolve(code === 0 ? parseSshConfigDump(stdout) : null));
+  });
+}
+
+interface SshRun {
+  code: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+function runSsh(args: string[], input: string, timeoutMs: number): Promise<SshRun> {
+  return new Promise((resolve) => {
+    const child = spawn("ssh", args, { stdio: ["pipe", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    const timer = setTimeout(() => child.kill("SIGTERM"), timeoutMs);
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      stdout += chunk;
+      // The first line answers the check; the daemon may keep the connection open.
+      if (stdout.includes("\n")) child.stdin.end();
+    });
+    child.stderr.on("data", (chunk: string) => {
+      stderr += chunk;
+    });
+    child.on("error", (error) => {
+      clearTimeout(timer);
+      resolve({ code: null, stdout, stderr: error.message });
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      resolve({ code, stdout, stderr });
+    });
+    child.stdin.on("error", () => undefined);
+    if (input) child.stdin.write(input);
+    else child.stdin.end();
+  });
+}
+
+const COMMAND_MARKER = "paseo-remote-deploy-command-ran";
+
+/**
+ * Logs in the way Paseo's saved host will, `-o IdentitiesOnly=yes -i keyFile`, and checks that it
+ * forwards to the daemon and does nothing else: a command runs nothing, and forwarding to another
+ * port is refused. Each login offers the same keys in the same order, so when sshd refuses the
+ * key and ssh logs in with another one from ~/.ssh/config, the command check catches it. Null
+ * when the key behaves, else what is wrong.
+ */
+export async function checkRestrictedKey(input: {
+  target: SshTarget;
+  options: SshOptions;
+  keyFile: string;
+  daemonPort: number;
+  timeoutMs?: number;
+}): Promise<string | null> {
+  const timeoutMs = input.timeoutMs ?? 30_000;
+  const base = [
+    "-T",
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "ControlPath=none",
+    "-o",
+    "ConnectTimeout=15",
+    "-o",
+    "IdentitiesOnly=yes",
+    "-i",
+    input.keyFile,
+    ...sshBaseArgs(input.target, input.options),
+  ];
+  const forward = (port: number, request: string) =>
+    runSsh(
+      [...base, "-W", `127.0.0.1:${port}`, "--", input.target.destination],
+      request,
+      timeoutMs,
+    );
+
+  const tunnel = await forward(input.daemonPort, "GET / HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n");
+  if (!/^HTTP\/1\.[01] \d{3}/u.test(tunnel.stdout)) {
+    const reason = tunnel.stderr.trim()
+      ? describeSshFailure(tunnel.stderr)
+      : "the daemon did not answer through the tunnel.";
+    return `Logging in with the key and forwarding to the daemon failed: ${reason}`;
+  }
+  const command = await runSsh(
+    [...base, "--", input.target.destination, `echo ${COMMAND_MARKER}`],
+    "",
+    timeoutMs,
+  );
+  if (command.stdout.includes(COMMAND_MARKER)) {
+    // Keys from ~/.ssh/config are offered after -i, so a refused key can hide behind one.
+    return "ssh logged in with a key that can run commands: sshd refused the dedicated key and ssh used another key from your SSH config, or sshd ignores the key's restrictions.";
+  }
+  const otherPort = input.daemonPort === 1 ? 2 : 1;
+  const other = await forward(otherPort, "");
+  if (!/prohibited/iu.test(other.stderr)) {
+    return `The key is not limited to the daemon's port: forwarding to port ${otherPort} was not refused.`;
+  }
+  return null;
+}

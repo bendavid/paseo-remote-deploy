@@ -21,6 +21,7 @@ import {
   type DeployFormField,
 } from "../shared/form";
 import {
+  getCapabilities,
   listJobs,
   startDeploy,
   type ConnectVia,
@@ -67,6 +68,23 @@ function useJobs() {
   return { jobs, refresh };
 }
 
+/** Null until the daemon answers; a daemon that cannot answer is treated as unable. */
+function useCapabilities() {
+  const fetchCapabilities = useRpc(getCapabilities);
+  const [dedicatedKey, setDedicatedKey] = useState<boolean | null>(null);
+  useEffect(() => {
+    let alive = true;
+    fetchCapabilities({}).then(
+      (capabilities) => alive && setDedicatedKey(capabilities.dedicatedKey),
+      () => alive && setDedicatedKey(false),
+    );
+    return () => {
+      alive = false;
+    };
+  }, [fetchCapabilities]);
+  return { dedicatedKey };
+}
+
 export function DeployScreen({ theme, layout, host }: PluginScreenProps) {
   const [form, setForm] = useState<DeployForm>(emptyDeployForm);
   const [errors, setErrors] = useState<Partial<Record<DeployFormField, string>>>({});
@@ -75,6 +93,7 @@ export function DeployScreen({ theme, layout, host }: PluginScreenProps) {
   const [jobId, setJobId] = useState<string | null>(null);
   const start = useRpc(startDeploy);
   const { jobs, refresh } = useJobs();
+  const capabilities = useCapabilities();
   const style = useMemo(
     () => ({
       scroll: { flex: 1, backgroundColor: theme.colors.surface0 },
@@ -107,7 +126,10 @@ export function DeployScreen({ theme, layout, host }: PluginScreenProps) {
   };
 
   const submit = async () => {
-    const parsed = parseDeployForm(form);
+    const parsed = parseDeployForm({
+      ...form,
+      dedicatedKey: form.dedicatedKey && capabilities.dedicatedKey === true,
+    });
     if (!parsed.ok) {
       setErrors(parsed.errors);
       return;
@@ -180,14 +202,39 @@ export function DeployScreen({ theme, layout, host }: PluginScreenProps) {
               <SettingsSelect
                 label="Add the host through"
                 hint={
-                  form.connectVia === "ssh"
-                    ? "Paseo keeps an SSH tunnel open. It needs SSH key login; you are warned before anything is installed if that fails."
-                    : "The daemon connects out to an end-to-end encrypted relay: Paseo's, unless you enter your own below. No inbound SSH after setup."
+                  form.connectVia === "relay"
+                    ? "The daemon connects out to an end-to-end encrypted relay: Paseo's, unless you enter your own below. No inbound SSH after setup."
+                    : form.dedicatedKey && capabilities.dedicatedKey
+                      ? "Paseo keeps an SSH tunnel open, logging in with the dedicated key below."
+                      : "Paseo keeps an SSH tunnel open. It needs SSH key login; you are warned before anything is installed if that fails."
                 }
                 value={form.connectVia}
                 options={CONNECT_OPTIONS}
                 onValueChange={(value) => set("connectVia", value)}
               />
+              {form.connectVia === "ssh" ? (
+                <SettingsSwitch
+                  label="Use a dedicated key"
+                  hint={
+                    capabilities.dedicatedKey === false
+                      ? `Needs a newer Paseo on ${host.label}, which can save a host with its own key.`
+                      : "Generate a key for this host alone, which the machine only lets forward to the daemon's port, and save the host with it. Your own SSH login is then only needed to deploy, so a password works."
+                  }
+                  value={form.dedicatedKey && capabilities.dedicatedKey === true}
+                  disabled={capabilities.dedicatedKey !== true}
+                  onValueChange={(value) => set("dedicatedKey", value)}
+                />
+              ) : null}
+              {form.connectVia === "ssh" && form.dedicatedKey && capabilities.dedicatedKey ? (
+                <SettingsInput
+                  label="Allowed source addresses"
+                  hint={`Optional. Addresses or networks ${host.label} connects from, such as 192.0.2.10 or 198.51.100.0/24, separated by commas. The key is refused from anywhere else, including from devices paired over SSH, which use the same key.`}
+                  placeholder="Any address"
+                  initialValue={form.keyFrom}
+                  onChangeText={(text) => set("keyFrom", text)}
+                  error={errors.keyFrom}
+                />
+              ) : null}
               {form.connectVia === "ssh" ? (
                 <SettingsSwitch
                   label="Enable relay"

@@ -14,6 +14,10 @@ export interface DeployForm {
   service: ServiceMode;
   /** SSH deploys: also turn on the remote daemon's relay. */
   enableRelay: boolean;
+  /** SSH deploys: log in with a key made for this host alone. */
+  dedicatedKey: boolean;
+  /** The dedicated key's allowed source addresses; only read when it is on. */
+  keyFrom: string;
   /** Relay fields; only read when the relay is on. Empty relayEndpoint means Paseo's relay. */
   relayEndpoint: string;
   relayTls: boolean;
@@ -40,6 +44,8 @@ export const emptyDeployForm: DeployForm = {
   paseoVersion: "",
   service: "auto",
   enableRelay: false,
+  dedicatedKey: false,
+  keyFrom: "",
   relayEndpoint: "",
   relayTls: true,
   relayPublicEndpoint: "",
@@ -128,6 +134,25 @@ export function parseRelayEndpoint(text: string): string | null | { error: strin
   return value;
 }
 
+/**
+ * An sshd `from=` pattern list: host names, addresses and CIDR ranges, with `*`, `?` and `!`. It
+ * goes inside a quoted authorized_keys option, so no quotes, spaces or line breaks.
+ */
+export function parseKeyFrom(text: string): string | null | { error: string } {
+  const value = text.trim().replace(/\s*,\s*/gu, ",");
+  if (!value) return null;
+  if (!/^[A-Za-z0-9.:*?!/_-]+(?:,[A-Za-z0-9.:*?!/_-]+)*$/u.test(value)) {
+    return {
+      error:
+        "Enter addresses or host names separated by commas, such as 192.0.2.10,198.51.100.0/24.",
+    };
+  }
+  if (value.split(",").every((pattern) => pattern.startsWith("!"))) {
+    return { error: "Add at least one address to allow; ! only excludes." };
+  }
+  return value;
+}
+
 export function parseDeployForm(form: DeployForm): ParsedDeployForm {
   const errors: Partial<Record<DeployFormField, string>> = {};
   const destination = parseSshDestination(form.destination);
@@ -182,6 +207,10 @@ export function parseDeployForm(form: DeployForm): ParsedDeployForm {
     }
   }
 
+  const dedicatedKey = form.connectVia === "ssh" && form.dedicatedKey;
+  const keyFrom = dedicatedKey ? parseKeyFrom(form.keyFrom) : null;
+  if (keyFrom && typeof keyFrom === "object") errors.keyFrom = keyFrom.error;
+
   if (Object.keys(errors).length > 0 || typeof destination === "string") {
     return { ok: false, errors };
   }
@@ -200,6 +229,8 @@ export function parseDeployForm(form: DeployForm): ParsedDeployForm {
       paseoVersion: paseoVersion || null,
       service: form.service,
       enableRelay: form.connectVia === "ssh" && form.enableRelay,
+      dedicatedKey,
+      keyFrom: typeof keyFrom === "string" ? keyFrom : null,
       relay,
     },
   };
@@ -214,4 +245,31 @@ export function defaultLabel(destination: string): string {
   const parsed = parseSshDestination(destination);
   if (typeof parsed === "string") return destination;
   return parsed.host.replace(/^\[(.*)\]$/u, "$1");
+}
+
+/** Where a device reaches the machine over SSH: an `#ssh=` link always names the user. */
+export interface DeviceAddress {
+  user: string;
+  /** A host name or address, IPv6 without brackets. */
+  host: string;
+  port: number;
+}
+
+/** Accepts `user@host`, `user@host:port`, `user@[v6]:port`, with or without `ssh://`. */
+export function parseDeviceAddress(text: string): DeviceAddress | string {
+  const value = text
+    .trim()
+    .replace(/^ssh:\/\//u, "")
+    .replace(/\/$/u, "");
+  const match = /^([^@\s/:]+)@(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)(?::(\d+))?$/u.exec(value);
+  if (!match) return "Enter the address as user@host or user@host:port.";
+  const port = match[3] ? Number(match[3]) : 22;
+  if (port < 1 || port > 65535) return "The SSH port must be between 1 and 65535.";
+  if (match[2]!.startsWith("-")) return "The host cannot start with -.";
+  return { user: match[1]!, host: match[2]!.replace(/^\[(.*)\]$/u, "$1"), port };
+}
+
+export function formatDeviceAddress(address: DeviceAddress): string {
+  const host = address.host.includes(":") ? `[${address.host}]` : address.host;
+  return `${address.user}@${host}${address.port === 22 ? "" : `:${address.port}`}`;
 }

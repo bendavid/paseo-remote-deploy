@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtempSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -13,7 +13,12 @@ import { buildImage, IMAGE } from "./remote";
 // then has to reach them over its own SSH link or the relay.
 
 const exec = promisify(execFile);
-const ORIGIN_IMAGE = "localhost/paseo-remote-deploy-e2e-origin:0.13.0";
+/**
+ * A directory of Paseo tarballs (`npm pack` of each workspace, as Paseo's own Docker image builds
+ * them) to run the origin daemon from instead of Paseo 0.13.0 from npm.
+ */
+const PACKS = process.env.RD_E2E_PASEO_PACKS || null;
+const ORIGIN_IMAGE = `localhost/paseo-remote-deploy-e2e-origin:${PACKS ? "packs" : "0.13.0"}`;
 const PLUGIN = join(import.meta.dirname, "..", "..");
 const run = `${process.pid}-${Math.random().toString(36).slice(2, 7)}`;
 const network = `rd-e2e-net-${run}`;
@@ -77,15 +82,19 @@ async function deployThroughOrigin(
 
 beforeAll(async () => {
   await buildImage();
-  await exec("podman", [
-    "build",
-    "-q",
-    "-t",
-    ORIGIN_IMAGE,
-    "-f",
-    join(import.meta.dirname, "Containerfile.origin"),
-    import.meta.dirname,
-  ]);
+  const context = mkdtempSync(join(tmpdir(), "rd-origin-context-"));
+  for (const file of ["Containerfile.origin", "origin-entrypoint.sh"]) {
+    copyFileSync(join(import.meta.dirname, file), join(context, file));
+  }
+  mkdirSync(join(context, "paseo-packs"));
+  for (const pack of PACKS ? readdirSync(PACKS).filter((name) => name.endsWith(".tgz")) : []) {
+    copyFileSync(join(PACKS!, pack), join(context, "paseo-packs", pack));
+  }
+  await exec(
+    "podman",
+    ["build", "-q", "-t", ORIGIN_IMAGE, "-f", join(context, "Containerfile.origin"), context],
+    { maxBuffer: 16 * 1024 * 1024 },
+  );
   await podman("network", "create", network);
   for (const name of Object.values(remotes)) {
     await podman(
@@ -236,3 +245,63 @@ test("cancelling at the key-login warning installs nothing", async () => {
   expect(listing).toMatch(/No such file/u);
   expect(listing).not.toMatch(/^\/home\/dev\/cancelled$/mu);
 });
+
+test.runIf(PACKS === null)("a Paseo without SSH key files offers no dedicated key", async () => {
+  expect(await rpc("deploy.capabilities", {})).toEqual({ dedicatedKey: false });
+});
+
+test.runIf(PACKS !== null)(
+  "a dedicated key: a password-only machine gets an SSH host the daemon brings online with that key alone",
+  async () => {
+    expect(await rpc("deploy.capabilities", {})).toEqual({ dedicatedKey: true });
+    const { job } = await deployThroughOrigin(
+      { destination: `dev@${remotes.passwordOnly}`, dedicatedKey: true },
+      { "Unknown host key": "yes", SSH: "devpass", "Restart the running daemon?": "restart" },
+    );
+    if (job.status !== "succeeded") console.log(job.log.join("\n"));
+    expect(job.status, job.error ?? "").toBe("succeeded");
+    expect(job.result).toMatchObject({
+      connectVia: "ssh",
+      hostStatus: "online",
+      dedicatedKey: {
+        file: expect.stringMatching(
+          /^\/home\/node\/\.local\/share\/paseo\/remote-deploy\/keys\/[0-9a-f]{16}$/u,
+        ),
+      },
+    });
+    // The account has no key of the origin's own, so the daemon's SSH link logged in with the key.
+    const host = (await client.listHosts()).hosts.find(
+      (candidate) => candidate.serverId === job.result?.serverId,
+    );
+    expect(host?.status).toBe("online");
+    expect(host?.targetDescription).toMatch(/^ssh:\/\//u);
+    const authorized = await podman(
+      "exec",
+      "-u",
+      "dev",
+      remotes.passwordOnly,
+      "cat",
+      "/home/dev/.ssh/authorized_keys",
+    );
+    expect(authorized).toMatch(
+      /^restrict,port-forwarding,permitopen="127\.0\.0\.1:\d+",permitlisten="127\.0\.0\.1:1",command="false" ssh-ed25519 \S+ paseo-remote-deploy:[0-9a-f]{16}\n$/u,
+    );
+
+    // The SSH pairing link goes to the address the origin resolved, or to one entered for devices.
+    const resolved = await rpc<{ pairing: { address: string; includesKey: boolean } }>(
+      "deploy.pairing",
+      { jobId: job.id, kind: "ssh" },
+    );
+    expect(resolved.pairing).toMatchObject({
+      address: `dev@${remotes.passwordOnly}`,
+      includesKey: true,
+    });
+    const entered = await rpc<{ pairing: { address: string; link: string } }>("deploy.pairing", {
+      jobId: job.id,
+      kind: "ssh",
+      address: "dev@vpn.example.com:2200",
+    });
+    expect(entered.pairing.address).toBe("dev@vpn.example.com:2200");
+    expect(decodeURIComponent(entered.pairing.link)).toContain("ssh://dev@vpn.example.com:2200?");
+  },
+);

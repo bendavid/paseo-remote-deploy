@@ -107,7 +107,7 @@ test("password login, unknown host key and no SSH key: installs, runs under syst
 
   // Asked for, the pairing link is the saved connection in Paseo's #connect= fragment, which the
   // app reads with its password, and the QR code holds that same link.
-  expect(job.result?.pairing).toBe(true);
+  expect(job.result?.pairings).toEqual(["relay"]);
   expect(pairing).not.toBeNull();
   const link = pairing!.link;
   expect(link.startsWith("https://app.paseo.sh/#connect=")).toBe(true);
@@ -165,9 +165,10 @@ test("redeploying over SSH with key login restarts the daemon and updates the sa
     forward.close();
   }
 
-  // Without the relay, an SSH deploy has no pairing link: the app has none for SSH connections.
-  expect(first.job.result?.pairing).toBe(false);
-  expect(first.pairing).toBeNull();
+  // Without the relay, an SSH deploy's only pairing link is an SSH link, without a login key: the
+  // device logs in with its own.
+  expect(first.job.result?.pairings).toEqual(["ssh"]);
+  expect(first.pairing).toMatchObject({ kind: "ssh", includesKey: false });
   expect(JSON.parse(await remote.asDev("cat ~/.paseo/config.json")).daemon.relay.enabled).toBe(
     false,
   );
@@ -188,7 +189,7 @@ test("redeploying over SSH with key login restarts the daemon and updates the sa
   expect(JSON.parse(await remote.asDev("cat ~/.paseo/config.json")).daemon.relay.enabled).toBe(
     true,
   );
-  expect(again.job.result?.pairing).toBe(true);
+  expect(again.job.result?.pairings).toEqual(["relay", "ssh"]);
   const link = again.pairing!.link;
   const paired = parseRelayConnectionUri(link);
   expect(paired).toMatchObject({

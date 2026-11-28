@@ -5,6 +5,17 @@ import { resolveNodeRelease } from "../../server/node-release";
 import type { DeployRequest, Job, Pairing } from "../../shared/rpc";
 
 /**
+ * The registry stands in for a daemon that saves SSH key files, which the plugin's pinned Paseo
+ * cannot parse yet, so the key file is set aside before describing the connection.
+ */
+function describeConnection(connection: string): string {
+  if (!connection.startsWith("ssh://")) return parseHostTarget(connection).description;
+  const url = new URL(connection);
+  url.searchParams.delete("identityFile");
+  return parseHostTarget(url.toString()).description;
+}
+
+/**
  * Records what the deploy saves, and reports every saved host online. `seed` adds a registration
  * as another source would have made it; `hosts` is the registry's current content.
  */
@@ -22,7 +33,7 @@ export function fakeHosts() {
       metadata: input.metadata ?? {},
       enabled: true,
       status: "online",
-      targetDescription: parseHostTarget(input.connection).description,
+      targetDescription: describeConnection(input.connection),
       lastOnlineAt: null,
       nextRetryAt: null,
       error: null,
@@ -72,12 +83,17 @@ export async function deploy(
     answers: Record<string, string>;
     /** Deploy another Node.js major than the plugin pins, to exercise upgrades and downgrades. */
     nodeMajor?: number;
+    /** Whether the fake daemon saves hosts with key files. */
+    supportsKeyFiles?: boolean;
+    /** Where dedicated keys go instead of this machine's data directory. */
+    keyDirectory?: string;
   },
 ): Promise<{
   job: Job;
   asked: string[];
   messages: Record<string, string>;
   pairing: Pairing | null;
+  sshPairing: Pairing | null;
 }> {
   const job = new DeployJob(
     {
@@ -97,6 +113,8 @@ export async function deploy(
       resolveNode: (platform) => resolveNodeRelease(platform, undefined, options.nodeMajor),
       sshOptions: options.sshOptions,
       hostOnlineTimeoutMs: 5_000,
+      supportsKeyFiles: () => options.supportsKeyFiles ?? false,
+      keyDirectory: options.keyDirectory,
     },
   );
   const asked: string[] = [];
@@ -122,6 +140,12 @@ export async function deploy(
     const { steps, warnings, result, log } = job.snapshot();
     console.log(JSON.stringify({ steps, warnings, result }, null, 2), "\n", log.join("\n"));
   }
-  // What the deploy.pairing RPC would send when someone asks to see the link.
-  return { job: job.snapshot(), asked, messages, pairing: job.pairing() };
+  // What the deploy.pairing RPC would send when someone asks to see a link.
+  return {
+    job: job.snapshot(),
+    asked,
+    messages,
+    pairing: job.pairing(),
+    sshPairing: job.pairing("ssh"),
+  };
 }

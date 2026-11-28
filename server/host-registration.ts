@@ -60,3 +60,13 @@ export function planRegistration<Host extends Registration>(input: {
       : input.hosts.filter((host) => !own.includes(host) && host.serverId === input.serverId);
   return { update: own[0] ?? null, removeOwn: own.slice(1), conflicts };
 }
+
+/**
+ * Whether the daemon saves SSH hosts that log in with a key file. Paseo's SDK gained
+ * `hosts.supportsSshIdentityFile()` with key files, so an older daemon has neither.
+ */
+export function supportsKeyFiles(hosts: object): boolean {
+  if (!("supportsSshIdentityFile" in hosts)) return false;
+  const check = hosts.supportsSshIdentityFile;
+  return typeof check === "function" && check.call(hosts) === true;
+}

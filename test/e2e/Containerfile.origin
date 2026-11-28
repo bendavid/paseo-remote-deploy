@@ -1,11 +1,20 @@
-# The daemon that runs the plugin: Paseo from npm, an OpenSSH client and its own ~/.ssh, so the
-# test never touches the developer's SSH configuration or known_hosts.
+# The daemon that runs the plugin: Paseo from npm, or from the tarballs of a Paseo checkout in
+# paseo-packs/, an OpenSSH client and its own ~/.ssh, so the test never touches the developer's
+# SSH configuration or known_hosts.
 FROM docker.io/library/node:22-bookworm-slim
 ARG PASEO_VERSION=0.13.0
+# Paseo's optional voice dependency downloads a native runtime the tests never use.
+ENV ONNXRUNTIME_NODE_INSTALL=skip
+COPY paseo-packs/ /tmp/paseo-packs/
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends openssh-client ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
- && npm install -g "@getpaseo/cli@${PASEO_VERSION}" --no-fund --no-audit
+ && if ls /tmp/paseo-packs/*.tgz >/dev/null 2>&1; then \
+      npm install -g /tmp/paseo-packs/*.tgz --no-fund --no-audit; \
+    else \
+      npm install -g "@getpaseo/cli@${PASEO_VERSION}" --no-fund --no-audit; \
+    fi \
+ && rm -rf /tmp/paseo-packs
 COPY origin-entrypoint.sh /usr/local/bin/origin-entrypoint.sh
 USER node
 WORKDIR /home/node

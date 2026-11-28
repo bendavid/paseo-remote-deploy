@@ -33,6 +33,13 @@ export const deployRequestSchema = z.object({
    */
   enableRelay: z.boolean().optional(),
   /**
+   * SSH deploys only: generate a key for this host alone, allow it on the machine only to forward
+   * to the daemon's port, and save the host with it. Needs a daemon that saves SSH key files.
+   */
+  dedicatedKey: z.boolean().optional(),
+  /** An sshd `from=` pattern list for the dedicated key: where this daemon connects from. */
+  keyFrom: z.string().min(1).max(512).nullable().optional(),
+  /**
    * A relay other than Paseo's, used only when the relay is on. `endpoint` is
    * what the remote daemon connects to; `publicEndpoint`, when set, is what clients are told to use.
    */
@@ -57,6 +64,7 @@ export const stepIdSchema = z.enum([
   "paseo",
   "configure",
   "service",
+  "key",
   "host",
 ]);
 export type StepId = z.infer<typeof stepIdSchema>;
@@ -89,6 +97,10 @@ export type Prompt = z.infer<typeof promptSchema>;
 export const jobStatusSchema = z.enum(["running", "waiting", "succeeded", "failed", "cancelled"]);
 export type JobStatus = z.infer<typeof jobStatusSchema>;
 
+/** relay: the relay connection and password. ssh: an SSH connection link for the Paseo app. */
+export const pairingKindSchema = z.enum(["relay", "ssh"]);
+export type PairingKind = z.infer<typeof pairingKindSchema>;
+
 export const jobResultSchema = z.object({
   connectVia: connectViaSchema,
   label: z.string(),
@@ -107,8 +119,16 @@ export const jobResultSchema = z.object({
   survivesLogout: z.boolean(),
   startsAtBoot: z.boolean(),
   hostStatus: z.string().nullable(),
-  /** A pairing link with the password can be shown; relay deploys only, while the job is kept. */
-  pairing: z.boolean(),
+  /** The pairing links that can be shown, while the job is kept. */
+  pairings: z.array(pairingKindSchema),
+  /** The dedicated key the saved host logs in with, when the deploy made one. */
+  dedicatedKey: z
+    .object({
+      /** On this daemon's machine. */
+      file: z.string(),
+      fingerprint: z.string(),
+    })
+    .nullable(),
 });
 export type JobResult = z.infer<typeof jobResultSchema>;
 
@@ -158,16 +178,40 @@ export const answerPrompt = defineRpc({
 
 /** The link holds the daemon password, so it is only sent when someone asks to see it. */
 export const pairingSchema = z.object({
+  kind: pairingKindSchema,
   link: z.string(),
   /** QR code rows, "1" for a dark module, without the quiet zone. */
   qr: z.array(z.string()),
+  /** SSH links: the `user@host[:port]` the device connects to. */
+  address: z.string().nullable(),
+  /** SSH links: why the address may not work from a device, such as a jump host. */
+  addressNote: z.string().nullable(),
+  /** SSH links: a limit on where the login key works, such as its `from=` addresses. */
+  keyNote: z.string().nullable(),
+  /** SSH links: whether the link carries a login key. */
+  includesKey: z.boolean(),
 });
 export type Pairing = z.infer<typeof pairingSchema>;
 
 export const getPairing = defineRpc({
   name: "deploy.pairing",
-  input: z.object({ jobId: z.string() }),
+  input: z.object({
+    jobId: z.string(),
+    kind: pairingKindSchema.optional(),
+    /** SSH links: `user@host[:port]` to use instead of the one this daemon resolved. */
+    address: z.string().max(512).nullable().optional(),
+  }),
   output: z.object({ pairing: pairingSchema.nullable() }),
+});
+
+/** What this daemon's Paseo lets a deploy do. */
+export const getCapabilities = defineRpc({
+  name: "deploy.capabilities",
+  input: z.object({}),
+  output: z.object({
+    /** Saving a host that logs in with its own key file. */
+    dedicatedKey: z.boolean(),
+  }),
 });
 
 export const cancelDeploy = defineRpc({

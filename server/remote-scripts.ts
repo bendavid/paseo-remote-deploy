@@ -191,6 +191,22 @@ for unit_file in "$config_home"/systemd/user/paseo-remote-deploy-*.service "$con
   units="$units$(basename "$unit_file")$(printf '\037')$(tr '\n' '\037' < "$unit_file")$(printf '\036')"
 done
 say units "$units"
+# The host key an SSH pairing link carries, read over this session, which ssh has verified: the
+# first type the app checks. PASEO_REMOTE_DEPLOY_HOST_KEYS stands in for /etc/ssh in tests.
+host_keys=$PASEO_REMOTE_DEPLOY_HOST_KEYS; [ -n "$host_keys" ] || host_keys=/etc/ssh
+for type in ed25519 ecdsa rsa; do
+  pub="$host_keys/ssh_host_$type""_key.pub"
+  if [ -r "$pub" ]; then
+    say hostKey "$(cut -d' ' -f1,2 < "$pub" | tr -d '\r\n')"
+    break
+  fi
+done
+# Which authorized_keys options sshd understands. sshd may be outside PATH; an sshd without -V
+# still prints its version in the usage message. The client is usually the same release.
+sshd_bin=$(command -v sshd 2>/dev/null); [ -n "$sshd_bin" ] || sshd_bin=/usr/sbin/sshd
+say sshVersion "$({ "$sshd_bin" -V 2>&1; ssh -V 2>&1; } | grep -o 'OpenSSH_[0-9][0-9.]*' | head -n 1)"
+# The address this daemon's machine connects from, as sshd sees it.
+say sshClient "$(printf '%s' "$SSH_CONNECTION" | cut -d' ' -f1)"
 `;
 
 /**
@@ -631,6 +647,48 @@ case "$result" in
     say terminalSocketError "$(printf '%s' "$result" | head -n 1)"
     ;;
 esac
+`;
+
+/**
+ * Inputs: KEY_TAG, KEY_LINES (this deployment's lines, one per line; empty removes them). Replaces
+ * the lines carrying KEY_TAG in ~/.ssh/authorized_keys and never touches any other line. The new
+ * file is written beside the old one and renamed over it, so a full disk or a dropped connection
+ * leaves the old file whole. A symbolic link is followed, so the file it points to is the one
+ * replaced.
+ */
+export const SET_AUTHORIZED_KEYS = String.raw`${PRELUDE}
+ssh_dir="$HOME/.ssh"
+file="$ssh_dir/authorized_keys"
+i=0
+while [ -L "$file" ]; do
+  i=$((i + 1)); [ "$i" -le 10 ] || fail "$ssh_dir/authorized_keys links through too many symbolic links."
+  link=$(readlink "$file") || fail "Could not read the link $file."
+  case "$link" in /*) file=$link ;; *) file="$(dirname "$file")/$link" ;; esac
+done
+if [ -e "$file" ]; then
+  [ -f "$file" ] || fail "$file is not a regular file."
+  if [ -z "$KEY_LINES" ] && ! grep -qF "$KEY_TAG" "$file"; then exit 0; fi
+elif [ -z "$KEY_LINES" ]; then
+  exit 0
+fi
+dir=$(dirname "$file")
+if [ ! -d "$dir" ]; then
+  (umask 077 && mkdir -p "$dir") || fail "Could not create $dir."
+fi
+tmp=$(mktemp "$dir/.authorized_keys.XXXXXX") || fail "Could not create a file in $dir."
+trap 'rm -f "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+if [ -e "$file" ]; then
+  grep -vF "$KEY_TAG" "$file" > "$tmp"; code=$?
+  [ "$code" -le 1 ] || fail "Could not read $file."
+fi
+if [ -n "$KEY_LINES" ]; then
+  printf '%s
+' "$KEY_LINES" >> "$tmp" || fail "Could not write $tmp."
+fi
+chmod 600 "$tmp" && mv -f "$tmp" "$file" || fail "Could not replace $file."
+trap - EXIT
+say authorizedKeys "$file"
 `;
 
 /** Inputs: CRON_TAG, CRON_LINES (empty to remove this deployment's lines). */

@@ -2,7 +2,10 @@ import { describe, expect, test } from "vitest";
 import {
   defaultLabel,
   emptyDeployForm,
+  formatDeviceAddress,
   parseDeployForm,
+  parseDeviceAddress,
+  parseKeyFrom,
   parseSshDestination,
   usesRelay,
 } from "../shared/form";
@@ -63,6 +66,8 @@ describe("parseDeployForm", () => {
         paseoVersion: null,
         service: "auto",
         enableRelay: false,
+        dedicatedKey: false,
+        keyFrom: null,
         relay: null,
       },
     });
@@ -184,4 +189,60 @@ describe("relay settings", () => {
     expect(parsed.ok).toBe(false);
     expect(!parsed.ok && parsed.errors[field]).toContain(message);
   });
+});
+
+describe("dedicated key", () => {
+  test("is an SSH option, with source addresses only read while it is on", () => {
+    const ssh = parseDeployForm({
+      ...emptyDeployForm,
+      destination: "dev@box",
+      dedicatedKey: true,
+      keyFrom: " 192.0.2.10 , 198.51.100.0/24,!198.51.100.7 ",
+    });
+    expect(ssh.ok && ssh.request).toMatchObject({
+      dedicatedKey: true,
+      keyFrom: "192.0.2.10,198.51.100.0/24,!198.51.100.7",
+    });
+    const relay = parseDeployForm({
+      ...emptyDeployForm,
+      destination: "dev@box",
+      connectVia: "relay",
+      dedicatedKey: true,
+      keyFrom: "not valid",
+    });
+    expect(relay.ok && relay.request).toMatchObject({ dedicatedKey: false, keyFrom: null });
+  });
+
+  test.each([
+    ['"quoted"', "separated by commas"],
+    ["a b", "separated by commas"],
+    ["!192.0.2.10", "at least one address"],
+  ])("refuses the source addresses %j", (keyFrom, message) => {
+    const parsed = parseKeyFrom(keyFrom);
+    expect(parsed && typeof parsed === "object" && parsed.error).toContain(message);
+  });
+});
+
+describe("parseDeviceAddress", () => {
+  test.each([
+    ["dev@build.example.com", { user: "dev", host: "build.example.com", port: 22 }],
+    ["ssh://dev@10.0.0.5:2222/", { user: "dev", host: "10.0.0.5", port: 2222 }],
+    ["me@[fe80::1]:2200", { user: "me", host: "fe80::1", port: 2200 }],
+  ])("reads %s and writes it back", (input, expected) => {
+    expect(parseDeviceAddress(input)).toEqual(expected);
+  });
+
+  test("writes port 22 and IPv6 the way it reads them", () => {
+    expect(formatDeviceAddress({ user: "me", host: "fe80::1", port: 2200 })).toBe(
+      "me@[fe80::1]:2200",
+    );
+    expect(formatDeviceAddress({ user: "dev", host: "box", port: 22 })).toBe("dev@box");
+  });
+
+  test.each(["build.example.com", "dev@host:0", "dev@-host", "dev@host path"])(
+    "refuses %j",
+    (input) => {
+      expect(typeof parseDeviceAddress(input)).toBe("string");
+    },
+  );
 });

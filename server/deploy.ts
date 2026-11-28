@@ -3,7 +3,7 @@ import { connect as netConnect, isIP } from "node:net";
 import { connect as tlsConnect } from "node:tls";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { defaultLabel } from "../shared/form";
+import { defaultLabel, formatDeviceAddress, parseDeviceAddress } from "../shared/form";
 import type {
   ConnectVia,
   DeployRequest,
@@ -12,6 +12,7 @@ import type {
   Pairing,
   JobStatus,
   JobSummary,
+  PairingKind,
   Prompt,
   PromptChoice,
   RelayRequest,
@@ -19,7 +20,21 @@ import type {
   StepId,
 } from "../shared/rpc";
 import { AskpassBroker, type AskpassRequest } from "./askpass";
-import { deploymentSourceKey, pairingLink, relayConnection, sshConnection } from "./connection";
+import {
+  authorizedKeyLine,
+  keyTag,
+  parseOpenSshVersion,
+  supportsPermitListen,
+  supportsRestrict,
+  type OpenSshVersion,
+} from "./authorized-keys";
+import {
+  deploymentSourceKey,
+  pairingLink,
+  relayConnection,
+  sshConnection,
+  sshLink,
+} from "./connection";
 import { encodeQr } from "./qr";
 import { type NodeRelease, type RemotePlatform } from "./node-release";
 import { planIdentity, type IdentityPlan } from "./deployment-identity";
@@ -43,6 +58,7 @@ import {
   PRUNE_NODE,
   RESOLVE_PASEO,
   PREPARE_SYSTEMD,
+  SET_AUTHORIZED_KEYS,
   SET_CRONTAB,
   START_DETACHED,
   START_SYSTEMD,
@@ -76,13 +92,24 @@ import {
   type WorktreesRootPlan,
 } from "./worktrees-root";
 import {
+  checkRestrictedKey,
   probeKeyLogin,
   RemoteSession,
+  resolveSshDestination,
   SshError,
   StepFailedError,
+  type ResolvedSshDestination,
   type SshOptions,
   type SshTarget,
 } from "./ssh";
+import {
+  defaultKeyDirectory,
+  generateSshKey,
+  keyFilePath,
+  removeKeyFile,
+  writeKeyFile,
+  type SshKeyPair,
+} from "./ssh-key";
 
 // Host types come through the plugin SDK: @getpaseo/client is not a module plugins can import.
 export type HostsApi = Pick<
@@ -100,6 +127,10 @@ export interface DeployDependencies {
   checkEndpoint?: (endpoint: string, useTls: boolean) => Promise<string | null>;
   /** How long to wait for the saved host to come online before reporting its status. */
   hostOnlineTimeoutMs?: number;
+  /** Whether this daemon saves SSH hosts with a key file; absent means it does not. */
+  supportsKeyFiles?: () => boolean;
+  /** Where dedicated keys are written on this daemon's machine. */
+  keyDirectory?: string;
 }
 
 const STEP_TITLES: Record<StepId, string> = {
@@ -110,6 +141,7 @@ const STEP_TITLES: Record<StepId, string> = {
   paseo: "Install Paseo",
   configure: "Configure the daemon",
   service: "Start the daemon",
+  key: "Install the dedicated key",
   host: "Add the host",
 };
 
@@ -161,6 +193,12 @@ interface Inspection {
   units: UnitFacts[];
   /** $PASEO_HOME/server-id: the daemon's identity, kept across restarts; null for a new home. */
   homeServerId: string | null;
+  /** The host's public key, `<type> <base64>`, for SSH pairing links; null when unreadable. */
+  hostKey: string | null;
+  /** The remote OpenSSH release, which decides the authorized_keys options; null when unknown. */
+  sshVersion: OpenSshVersion | null;
+  /** The address the remote sees this daemon's machine connect from. */
+  sshClient: string | null;
 }
 
 interface HomeConfig {
@@ -270,6 +308,9 @@ export function readInspection(values: Map<string, string>): Inspection {
     homeServerId: /^srv_[A-Za-z0-9_-]+$/u.test(values.get("serverId") ?? "")
       ? values.get("serverId")!
       : null,
+    hostKey: HOST_KEY.test(values.get("hostKey") ?? "") ? values.get("hostKey")! : null,
+    sshVersion: parseOpenSshVersion(values.get("sshVersion")),
+    sshClient: nonEmpty(values.get("sshClient")),
     units: (values.get("units") ?? "")
       .split("\u001e")
       .filter((entry) => entry.includes("\u001f"))
@@ -278,6 +319,29 @@ export function readInspection(values: Map<string, string>): Inspection {
         return readUnit(name, lines.join("\n"));
       }),
   };
+}
+
+/** The host key types Paseo's app verifies, as an OpenSSH .pub line starts. */
+const HOST_KEY = /^(?:ssh-ed25519|ecdsa-sha2-nistp(?:256|384|521)|ssh-rsa) [A-Za-z0-9+/]+={0,2}$/u;
+
+/** What an SSH pairing link needs, kept in memory like the relay link. */
+interface SshPairing {
+  resolved: ResolvedSshDestination;
+  hostKey: string;
+  daemonPort: number;
+  password: string;
+  /** The dedicated key, which the link carries for the device to log in with. */
+  loginKey: SshKeyPair | null;
+  /** The dedicated key's `from=` patterns. */
+  keyFrom: string | null;
+}
+
+/** The dedicated key, once installed and checked. */
+interface InstalledKey {
+  file: string;
+  key: SshKeyPair;
+  /** The key's `from=` patterns, which apply to a device using it too. */
+  from: string | null;
 }
 
 function errorCode(error: unknown): string | null {
@@ -336,6 +400,8 @@ export class DeployJob {
    * long as the job is, and left out of snapshots: it is sent only when someone asks for it.
    */
   private pairingLink: string | null = null;
+  /** What the SSH pairing link is built from, with the daemon password and the dedicated key. */
+  private sshPairing: SshPairing | null = null;
   /** Registrations made outside this plugin that the user agreed to replace. */
   private readonly replaceApproved = new Set<string>();
   private readonly log: string[] = [];
@@ -344,6 +410,11 @@ export class DeployJob {
   /** A relay deploy, or an SSH deploy that also turns the relay on for directly paired devices. */
   private get relayEnabled(): boolean {
     return this.connectVia === "relay" || this.request.enableRelay === true;
+  }
+
+  /** SSH deploys that make a key for this host alone. */
+  private get usesDedicatedKey(): boolean {
+    return this.connectVia === "ssh" && this.request.dedicatedKey === true;
   }
 
   constructor(
@@ -374,12 +445,63 @@ export class DeployJob {
     };
   }
 
-  pairing(): Pairing | null {
-    if (!this.pairingLink) return null;
-    const qr = encodeQr(this.pairingLink).map((row) =>
-      row.map((dark) => (dark ? "1" : "0")).join(""),
-    );
-    return { link: this.pairingLink, qr };
+  /** The pairing links this deploy can show; the first is shown unless another is asked for. */
+  private pairingKinds(): PairingKind[] {
+    return [
+      ...(this.pairingLink ? (["relay"] as const) : []),
+      ...(this.sshPairing ? (["ssh"] as const) : []),
+    ];
+  }
+
+  /**
+   * Builds a pairing link when asked. An SSH link goes to the address this daemon resolved for
+   * the destination, or `address` when the device reaches the machine another way.
+   */
+  pairing(kind?: PairingKind, address?: string | null): Pairing | null {
+    const chosen = kind ?? this.pairingKinds()[0];
+    if (chosen === "relay" && this.pairingLink) {
+      return {
+        kind: "relay",
+        link: this.pairingLink,
+        qr: qrRows(this.pairingLink),
+        address: null,
+        addressNote: null,
+        keyNote: null,
+        includesKey: false,
+      };
+    }
+    if (chosen !== "ssh" || !this.sshPairing) return null;
+    const pairing = this.sshPairing;
+    const override = address?.trim() ? parseDeviceAddress(address) : null;
+    if (typeof override === "string") throw new Error(override);
+    const target = override ?? {
+      user: pairing.resolved.user,
+      host: pairing.resolved.hostname,
+      port: pairing.resolved.port,
+    };
+    const link = sshLink({
+      user: target.user,
+      host: target.host,
+      port: target.port,
+      daemonPort: pairing.daemonPort,
+      hostKey: pairing.hostKey,
+      password: pairing.password,
+      loginKeySeed: pairing.loginKey?.seed ?? null,
+    });
+    return {
+      kind: "ssh",
+      link,
+      qr: qrRows(link),
+      address: formatDeviceAddress(target),
+      addressNote:
+        override || !pairing.resolved.proxy
+          ? null
+          : `This daemon reaches ${pairing.resolved.hostname} through ${pairing.resolved.proxy}, which a device cannot use. Enter an address the device reaches directly.`,
+      keyNote: pairing.keyFrom
+        ? `The key only works from ${pairing.keyFrom}, so the device has to connect from there too.`
+        : null,
+      includesKey: pairing.loginKey !== null,
+    };
   }
 
   snapshot(): Job {
@@ -428,6 +550,11 @@ export class DeployJob {
       const options = this.deps.sshOptions ?? [];
 
       begin("connect");
+      if (this.usesDedicatedKey && !this.deps.supportsKeyFiles?.()) {
+        throw new DeployFailedError(
+          "Paseo on this daemon cannot save a host with its own key. Update Paseo here, or deploy without a dedicated key.",
+        );
+      }
       broker = await AskpassBroker.create((request) => this.askSsh(request));
       session = await RemoteSession.open({
         target,
@@ -437,6 +564,8 @@ export class DeployJob {
         signal: this.abort.signal,
       });
       this.setStep("connect", "done", `Connected to ${this.request.destination}.`);
+      // What a device's SSH link points at, as this daemon's ssh would resolve it.
+      const resolved = await resolveSshDestination(target, options);
 
       begin("keyLogin");
       await this.checkKeyLogin(target, options);
@@ -494,6 +623,16 @@ export class DeployJob {
         ...inspected,
         daemonRunning: probe.values.get("daemonRunning") === "yes",
       };
+      if (inspection.sshClient) {
+        this.appendLog(
+          `${inspection.hostname} sees this daemon's machine connect from ${inspection.sshClient}.`,
+        );
+      }
+      if (this.usesDedicatedKey && !supportsRestrict(inspection.sshVersion)) {
+        throw new DeployFailedError(
+          `${inspection.hostname} runs OpenSSH ${inspection.sshVersion?.major}.${inspection.sshVersion?.minor}, which cannot limit a key to forwarding; that needs 7.2 or later. Deploy without a dedicated key.`,
+        );
+      }
       const stranded = probe.values.has("worktreesInRoot")
         ? Number(probe.values.get("worktreesInRoot")) || 0
         : null;
@@ -677,6 +816,16 @@ export class DeployJob {
         `${describePlan(plan, unit)}. Paseo ${ready.values.get("daemonVersion") ?? paseoVersion} running${serverId ? ` as ${serverId}` : ""}.`,
       );
 
+      begin("key");
+      const installed = await this.installKey({
+        session,
+        target,
+        options,
+        inspection,
+        deploymentId: identity.id,
+        daemonPort,
+      });
+
       begin("host");
       const label = this.request.label ?? defaultLabel(this.request.destination);
       // With the relay on, its connection is also what a paired device uses.
@@ -690,6 +839,7 @@ export class DeployJob {
               sshPort: this.request.sshPort,
               daemonPort,
               password,
+              identityFile: installed?.file ?? null,
             })
           : relayTarget!;
       const saved = await this.saveHost({
@@ -703,6 +853,20 @@ export class DeployJob {
       });
       if (relayTarget) {
         this.pairingLink = pairingLink(relayTarget, nonEmpty(ready.values.get("pairingUrl")));
+      }
+      if (this.connectVia === "ssh" && resolved && inspection.hostKey) {
+        this.sshPairing = {
+          resolved,
+          hostKey: inspection.hostKey,
+          daemonPort,
+          password,
+          loginKey: installed?.key ?? null,
+          keyFrom: installed?.from ?? null,
+        };
+      } else if (this.connectVia === "ssh") {
+        this.appendLog(
+          `No SSH pairing link: ${resolved ? `could not read a host key of ${inspection.hostname} in /etc/ssh` : `ssh -G could not resolve ${this.request.destination}`}.`,
+        );
       }
       const status = await this.waitForHost(saved.registrationId);
       // Housekeeping comes last, once the host is saved with the new password: however it ends,
@@ -726,7 +890,8 @@ export class DeployJob {
         survivesLogout: plan.survivesLogout,
         startsAtBoot: plan.startsAtBoot,
         hostStatus: status.status,
-        pairing: this.pairingLink !== null,
+        pairings: this.pairingKinds(),
+        dedicatedKey: installed && { file: installed.file, fingerprint: installed.key.fingerprint },
       };
       this.finish("succeeded");
     } catch (error) {
@@ -751,6 +916,10 @@ export class DeployJob {
   private async checkKeyLogin(target: SshTarget, options: SshOptions): Promise<void> {
     if (this.connectVia === "relay") {
       this.setStep("keyLogin", "skipped", "Not needed: the host is added through the relay.");
+      return;
+    }
+    if (this.usesDedicatedKey) {
+      this.setStep("keyLogin", "skipped", "Not needed: the host logs in with its dedicated key.");
       return;
     }
     const probe = await probeKeyLogin(target, options);
@@ -783,6 +952,142 @@ export class DeployJob {
       "warning",
       "Key login failed; the host will be added through the relay.",
     );
+  }
+
+  /**
+   * With a dedicated key: writes it on this machine, adds its line to authorized_keys, and checks
+   * the key does what its line says. The SSH pairing link carries the same key. Without a
+   * dedicated key, removes the line and the file an earlier deploy with one left. Null when the
+   * host logs in with the user's own SSH login.
+   */
+  private async installKey(input: {
+    session: RemoteSession;
+    target: SshTarget;
+    options: SshOptions;
+    inspection: Inspection;
+    deploymentId: string;
+    daemonPort: number;
+  }): Promise<InstalledKey | null> {
+    const { session, inspection } = input;
+    const tag = keyTag(input.deploymentId);
+    const file = keyFilePath(this.deps.keyDirectory ?? defaultKeyDirectory(), input.deploymentId);
+    if (!this.usesDedicatedKey) {
+      // Housekeeping for deploys that never used the option: it never fails the deploy.
+      try {
+        const removed = await session.run(
+          SET_AUTHORIZED_KEYS,
+          { KEY_TAG: tag, KEY_LINES: "" },
+          MINUTE,
+        );
+        const from = nonEmpty(removed.values.get("authorizedKeys"));
+        if (from) this.appendLog(`Removed an earlier deploy's dedicated key from ${from}.`);
+      } catch (error) {
+        if (!(error instanceof StepFailedError)) throw error;
+        this.appendLog(
+          `Could not check authorized_keys for an earlier dedicated key: ${error.message}`,
+        );
+      }
+      removeKeyFile(file);
+      this.setStep(
+        "key",
+        "skipped",
+        this.connectVia === "relay"
+          ? "Not used: the host is added through the relay."
+          : "Not used: the host logs in with your SSH login.",
+      );
+      return null;
+    }
+    const key = generateSshKey();
+    const blockListen = supportsPermitListen(inspection.sshVersion);
+    const from = this.request.keyFrom ?? null;
+    const line = authorizedKeyLine({
+      publicLine: key.publicLine,
+      daemonPort: input.daemonPort,
+      blockListen,
+      from,
+      comment: tag,
+    });
+    writeKeyFile(file, key, tag);
+    let authorizedKeys = "~/.ssh/authorized_keys";
+    let problem: string | null;
+    try {
+      const written = await session.run(
+        SET_AUTHORIZED_KEYS,
+        { KEY_TAG: tag, KEY_LINES: line },
+        MINUTE,
+      );
+      authorizedKeys = written.values.get("authorizedKeys") ?? authorizedKeys;
+      problem = await checkRestrictedKey({
+        target: input.target,
+        options: input.options,
+        keyFile: file,
+        daemonPort: input.daemonPort,
+      });
+    } catch (error) {
+      if (!(error instanceof StepFailedError)) {
+        removeKeyFile(file);
+        throw error;
+      }
+      problem = error.message;
+    }
+    if (problem) {
+      await session
+        .run(SET_AUTHORIZED_KEYS, { KEY_TAG: tag, KEY_LINES: "" }, MINUTE)
+        .catch((error: unknown) =>
+          this.warnings.push(
+            `Could not remove the dedicated key from ${authorizedKeys} again: ${messageOf(error)} Remove the line ending in ${tag} yourself.`,
+          ),
+        );
+      removeKeyFile(file);
+      await this.fallBackToOwnLogin(input.target, input.options, problem);
+      return null;
+    }
+    if (!blockListen) {
+      this.warnings.push(
+        `${inspection.hostname} runs OpenSSH ${inspection.sshVersion?.major}.${inspection.sshVersion?.minor}, which cannot stop a key from listening on ports (permitlisten needs 7.8), so the dedicated key can also open ports on the machine's loopback address.`,
+      );
+    }
+    this.setStep(
+      "key",
+      blockListen ? "done" : "warning",
+      `Added a key for this host alone to ${authorizedKeys}: it only forwards to 127.0.0.1:${input.daemonPort}${
+        from ? `, from ${from}` : ""
+      }. ${key.fingerprint}, in ${file}.`,
+    );
+    return { file, key, from };
+  }
+
+  /** The dedicated key failed its check: the host can still use the user's own key login. */
+  private async fallBackToOwnLogin(
+    target: SshTarget,
+    options: SshOptions,
+    problem: string,
+  ): Promise<void> {
+    this.setStep("key", "warning", problem);
+    const probe = await probeKeyLogin(target, options);
+    if (!probe.ok) {
+      throw new DeployFailedError(
+        `${problem} The keys were removed again. The daemon runs, but no host was saved: without the dedicated key Paseo needs your SSH key login, which failed too. Deploy again through the relay, or once the key can work.`,
+      );
+    }
+    const choice = await this.ask({
+      kind: "choice",
+      title: KEY_FAILED_TITLE,
+      message: `${problem}\n\nThe keys were removed again. Save the host with your own SSH login instead, as without a dedicated key? Cancelling leaves the daemon running without a saved host.`,
+      choices: [
+        { value: "own", label: "Use my SSH login", tone: "primary" },
+        { value: "cancel", label: "Cancel", tone: "default" },
+      ],
+    });
+    if (choice !== "own") {
+      throw new DeployFailedError(
+        "The daemon runs, but no host was saved, because its dedicated key does not work.",
+      );
+    }
+    this.warnings.push(
+      `The dedicated key did not work, so the host logs in with your own SSH login: ${problem}`,
+    );
+    this.setStep("key", "warning", "The dedicated key did not work; the host uses your SSH login.");
   }
 
   /**
@@ -1494,6 +1799,8 @@ export class DeployJob {
 
 export const DOWNLOAD_TITLE = "Download and install?";
 
+export const KEY_FAILED_TITLE = "The dedicated key does not work";
+
 /** Asked when the worktree root changes and no other question already says so. */
 export const WORKTREES_TITLE = "Change the worktree root?";
 
@@ -1528,6 +1835,10 @@ export function describeDownloads(
     ...items,
     "Cancelling leaves that machine as it is.",
   ].join("\n");
+}
+
+function qrRows(text: string): string[] {
+  return encodeQr(text).map((row) => row.map((dark) => (dark ? "1" : "0")).join(""));
 }
 
 function requireValue(values: Map<string, string>, key: string): string {
