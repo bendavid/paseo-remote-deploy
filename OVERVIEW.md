@@ -33,7 +33,7 @@ An SSH deploy can turn on **Use a dedicated key**. The plugin then generates an 
 On the machine, the key can only forward to the daemon's port:
 
 ```
-restrict,port-forwarding,permitopen="127.0.0.1:<port>",permitlisten="127.0.0.1:1",command="false" ssh-ed25519 … paseo-remote-deploy:<deployment ID>
+restrict,port-forwarding,permitopen="127.0.0.1:<port>",permitlisten="127.0.0.1:1",command="false" ssh-ed25519 … paseo-remote-deploy:<deployment ID> <machine>
 ```
 
 - `restrict` turns off terminals, agent and X11 forwarding, `~/.ssh/rc` and all forwarding. `port-forwarding` turns TCP forwarding back on, and `permitopen` limits it to the daemon's port.
@@ -45,7 +45,7 @@ sshd has no key option that stops the key from listening on Unix sockets in your
 
 Devices paired with the SSH link use the same key, so `from=` applies to them too, and removing the key's line cuts off this daemon and every paired device at once.
 
-After adding the line, the plugin logs in with the key as Paseo will and checks that it reaches the daemon, runs no command and opens no other port. If the check fails, for example because sshd reads keys from another file, `from=` does not match, or a key from your SSH config logged in instead, the plugin removes the line again and offers to save the host with your own SSH login. It only replaces lines that carry its tag, writes the new file beside the old one and renames it into place, and follows a symbolic link to the file it points to. A redeploy makes a new key, and a redeploy without the option removes it. Removing the host in Paseo leaves the line on the machine; delete the line ending in the deployment's tag yourself.
+After adding the line, the plugin logs in with the key as Paseo will and checks that it reaches the daemon, runs no command and opens no other port. If the check fails, for example because sshd reads keys from another file, `from=` does not match, or a key from your SSH config logged in instead, the plugin removes the line again and offers to save the host with your own SSH login. It only replaces lines that carry its tag, writes the new file beside the old one and renames it into place, and follows a symbolic link to the file it points to. A redeploy makes a new key, and a redeploy without the option removes it. Removing the host in Paseo leaves the line on the machine; delete the line with the deployment's tag yourself. The comment ends with the name of the machine the deployment runs on, which tells the lines apart in a home shared between machines, such as on AFS or NFS. The line works on every machine that shares the home, but only reaches the daemon's port on each, and the daemon runs only on its own machine.
 
 ## Keeping the daemon running
 

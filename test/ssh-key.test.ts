@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import {
   authorizedKeyLine,
+  keyComment,
   keyTag,
   parseOpenSshVersion,
   supportsPermitListen,
@@ -75,6 +76,16 @@ describe("authorizedKeyLine", () => {
     ).toBe(
       'restrict,port-forwarding,permitopen="127.0.0.1:7000",command="false" ssh-ed25519 AAAA tag',
     );
+  });
+
+  test("names the deployment's machine after the tag, which stays what removal matches", () => {
+    expect(keyComment("0123456789abcdef", "lxplus9123.cern.ch")).toBe(
+      "paseo-remote-deploy:0123456789abcdef lxplus9123.cern.ch",
+    );
+    expect(keyComment("0123456789abcdef", "odd host\n$(name)")).toBe(
+      "paseo-remote-deploy:0123456789abcdef oddhostname",
+    );
+    expect(keyComment("0123456789abcdef", "")).toBe(keyTag("0123456789abcdef"));
   });
 
   test("reads the OpenSSH release from sshd and ssh", () => {

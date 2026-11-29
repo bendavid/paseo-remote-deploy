@@ -3,6 +3,16 @@ export function keyTag(deploymentId: string): string {
   return `paseo-remote-deploy:${deploymentId}`;
 }
 
+/**
+ * The key's comment: its tag, then the deployment's machine. A home shared between machines
+ * holds one authorized_keys for all of them, and the name tells their lines apart when you edit
+ * it. Only the tag is matched, so lines from before the name are still replaced.
+ */
+export function keyComment(deploymentId: string, machine: string): string {
+  const name = machine.replace(/[^A-Za-z0-9._-]/gu, "");
+  return name ? `${keyTag(deploymentId)} ${name}` : keyTag(deploymentId);
+}
+
 export interface OpenSshVersion {
   major: number;
   minor: number;

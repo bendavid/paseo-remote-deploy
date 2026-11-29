@@ -127,9 +127,10 @@ test("a dedicated key: deploys with a password, saves the host with a key that o
   const lines = (await remote.asDev("cat ~/.ssh/authorized_keys")).trim().split("\n");
   expect(lines).toHaveLength(1);
   const tag = `paseo-remote-deploy:${keyFile.split("/").at(-1)}`;
+  const machine = (await remote.asDev("hostname")).trim();
   expect(lines[0]).toMatch(
     new RegExp(
-      `^restrict,port-forwarding,permitopen="127\\.0\\.0\\.1:${daemonPort}",permitlisten="127\\.0\\.0\\.1:1",command="false" ssh-ed25519 \\S+ ${tag}$`,
+      `^restrict,port-forwarding,permitopen="127\\.0\\.0\\.1:${daemonPort}",permitlisten="127\\.0\\.0\\.1:1",command="false" ssh-ed25519 \\S+ ${tag} ${machine}$`,
       "u",
     ),
   );

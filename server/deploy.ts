@@ -22,6 +22,7 @@ import type {
 import { AskpassBroker, type AskpassRequest } from "./askpass";
 import {
   authorizedKeyLine,
+  keyComment,
   keyTag,
   parseOpenSshVersion,
   supportsPermitListen,
@@ -1000,14 +1001,15 @@ export class DeployJob {
     const key = generateSshKey();
     const blockListen = supportsPermitListen(inspection.sshVersion);
     const from = this.request.keyFrom ?? null;
+    const comment = keyComment(input.deploymentId, inspection.hostname);
     const line = authorizedKeyLine({
       publicLine: key.publicLine,
       daemonPort: input.daemonPort,
       blockListen,
       from,
-      comment: tag,
+      comment,
     });
-    writeKeyFile(file, key, tag);
+    writeKeyFile(file, key, comment);
     let authorizedKeys = "~/.ssh/authorized_keys";
     let problem: string | null;
     try {
@@ -1035,7 +1037,7 @@ export class DeployJob {
         .run(SET_AUTHORIZED_KEYS, { KEY_TAG: tag, KEY_LINES: "" }, MINUTE)
         .catch((error: unknown) =>
           this.warnings.push(
-            `Could not remove the dedicated key from ${authorizedKeys} again: ${messageOf(error)} Remove the line ending in ${tag} yourself.`,
+            `Could not remove the dedicated key from ${authorizedKeys} again: ${messageOf(error)} Remove the line with ${tag} yourself.`,
           ),
         );
       removeKeyFile(file);

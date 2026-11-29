@@ -284,7 +284,7 @@ test.runIf(PACKS !== null)(
       "/home/dev/.ssh/authorized_keys",
     );
     expect(authorized).toMatch(
-      /^restrict,port-forwarding,permitopen="127\.0\.0\.1:\d+",permitlisten="127\.0\.0\.1:1",command="false" ssh-ed25519 \S+ paseo-remote-deploy:[0-9a-f]{16}\n$/u,
+      /^restrict,port-forwarding,permitopen="127\.0\.0\.1:\d+",permitlisten="127\.0\.0\.1:1",command="false" ssh-ed25519 \S+ paseo-remote-deploy:[0-9a-f]{16} [\w.-]+\n$/u,
     );
 
     // The SSH pairing link goes to the address the origin resolved, or to one entered for devices.
